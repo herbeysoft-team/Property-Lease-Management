@@ -53,7 +53,6 @@ export default function InvoicesList() {
   };
 
   const handleViewSlip = (inv) => {
-    console.log(inv)
     // Shape invoice into ReceiptSlip-compatible data
     setSlipData({
       invoiceNo:  inv.invoiceNo,

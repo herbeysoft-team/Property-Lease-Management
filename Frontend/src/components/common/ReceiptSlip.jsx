@@ -52,7 +52,6 @@ const fmtNaira = (v) =>
 // ─────────────────────────────────────────────────────────────────────────────
 export function ReceiptSlip({ open, onClose, type = 'payment', data }) {
   const slipRef = useRef();
-
   if (!data) return null;
 
   // ── Normalise fields across payment vs invoice ───────────────────────────

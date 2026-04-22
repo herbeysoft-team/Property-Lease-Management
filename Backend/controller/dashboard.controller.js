@@ -1,161 +1,170 @@
-const prisma = require('../config/prisma');
+const db = require('../utils/db');
 const { successResponse, errorResponse } = require('../utils/helper');
-const { isExpiringSoon, daysUntil } = require('../utils/dateUtils');
+const { daysUntil } = require('../utils/dateUtils');
+
 
 // GET /api/dashboard/overview
 const getOverview = async (req, res) => {
   try {
-    const now = new Date();
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const now              = new Date();
+    const startOfMonth     = new Date(now.getFullYear(), now.getMonth(), 1);
     const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const endOfLastMonth = new Date(now.getFullYear(), now.getMonth(), 0);
+    const endOfLastMonth   = new Date(now.getFullYear(), now.getMonth(), 0);
+    const in30Days         = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
 
     const [
-      totalProperties,
-      totalUnits,
-      occupiedUnits,
-      totalTenants,
-      totalActiveLeases,
-      expiringLeases,
-      pendingMaintenance,
-      currentMonthRevenue,
-      lastMonthRevenue,
-      activeArrears,
-      recentActivity,
-      maintenanceByPriority,
+      [totalPropRow], [totalUnitRow], [occupiedRow], [tenantRow],
+      [activeLeaseRow], expiringRows, [pendingMaintRow],
+      [currRevRow], [lastRevRow], [arrearsRow],
+      recentActivity, maintenanceBreakdown,
     ] = await Promise.all([
-      // Properties
-      prisma.property.count({ where: { status: 'active' } }),
+      db.query(`SELECT COUNT(*) AS c FROM property WHERE status = 'active'`),
+      db.query(`SELECT COUNT(*) AS c FROM unit`),
+      db.query(`SELECT COUNT(*) AS c FROM unit WHERE status = 'occupied'`),
+      db.query(`SELECT COUNT(*) AS c FROM tenant`),
+      db.query(`SELECT COUNT(*) AS c FROM lease WHERE status = 'active'`),
 
-      // Units
-      prisma.unit.count(),
-      prisma.unit.count({ where: { status: 'occupied' } }),
+      db.query(
+        `SELECT l.id, l.referenceNo, l.endDate,
+           t.firstName, t.lastName, t.phone,
+           u.identifier, p.name AS prop_name
+         FROM lease l
+         JOIN tenant t ON t.id = l.tenantId
+         JOIN unit u ON u.id = l.unitId
+         JOIN property p ON p.id = u.propertyId
+         WHERE l.status = 'active' AND l.endDate >= ? AND l.endDate <= ?
+         ORDER BY l.endDate ASC LIMIT 8`,
+        [now, in30Days]
+      ),
 
-      // Tenants
-      prisma.tenant.count(),
+      db.query(`SELECT COUNT(*) AS c FROM maintenancerequest WHERE status = 'pending'`),
 
-      // Active leases
-      prisma.lease.count({ where: { status: 'active' } }),
+      db.query(
+        `SELECT COALESCE(SUM(amount), 0) AS total 
+         FROM payment WHERE status = 'cleared' AND dateIssued >= ?`,
+        [startOfMonth]
+      ),
 
-      // Leases expiring in 30 days
-      prisma.lease.findMany({
-        where: {
-          status: 'active',
-          endDate: {
-            gte: now,
-            lte: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
-          },
-        },
-        include: {
-          tenant: { select: { firstName: true, lastName: true, phone: true } },
-          unit: {
-            select: {
-              identifier: true,
-              property: { select: { name: true } },
-            },
-          },
-        },
-        orderBy: { endDate: 'asc' },
-        take: 8,
-      }),
+      db.query(
+        `SELECT COALESCE(SUM(amount), 0) AS total 
+         FROM payment WHERE status = 'cleared' 
+         AND dateIssued >= ? AND dateIssued <= ?`,
+        [startOfLastMonth, endOfLastMonth]
+      ),
 
-      // Pending maintenance
-      prisma.maintenanceRequest.count({ where: { status: 'pending' } }),
+      db.query(
+        `SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS cnt 
+         FROM payment WHERE status IN ('arrears','overdue')`
+      ),
 
-      // Current month revenue (cleared payments)
-      prisma.payment.aggregate({
-        where: {
-          status: 'cleared',
-          dateIssued: { gte: startOfMonth },
-        },
-        _sum: { amount: true },
-      }),
+      db.query(
+        `SELECT p.id, p.receiptNo, p.category, p.description, p.amount, p.status, p.dateIssued,
+           t.firstName, t.lastName,
+           u.identifier, pr.name AS prop_name
+         FROM payment p
+         JOIN lease l ON l.id = p.leaseId
+         JOIN tenant t ON t.id = l.tenantId
+         JOIN unit u ON u.id = l.unitId
+         JOIN property pr ON pr.id = u.propertyId
+         ORDER BY p.createdAt DESC LIMIT 10`
+      ),
 
-      // Last month revenue
-      prisma.payment.aggregate({
-        where: {
-          status: 'cleared',
-          dateIssued: { gte: startOfLastMonth, lte: endOfLastMonth },
-        },
-        _sum: { amount: true },
-      }),
-
-      // Active arrears
-      prisma.payment.aggregate({
-        where: { status: { in: ['arrears', 'overdue'] } },
-        _sum: { amount: true },
-        _count: true,
-      }),
-
-      // Recent activity (last 10 payments)
-      prisma.payment.findMany({
-        take: 10,
-        orderBy: { createdAt: 'desc' },
-        include: {
-          lease: {
-            include: {
-              tenant: { select: { firstName: true, lastName: true } },
-              unit: {
-                select: {
-                  identifier: true,
-                  property: { select: { name: true } },
-                },
-              },
-            },
-          },
-        },
-      }),
-
-      // Maintenance grouped by priority
-      prisma.maintenanceRequest.groupBy({
-        by: ['priority', 'status'],
-        _count: { id: true },
-      }),
+      db.query(
+        `SELECT priority, status, COUNT(*) AS cnt 
+         FROM maintenancerequest GROUP BY priority, status`
+      ),
     ]);
 
-    const vacantUnits = totalUnits - occupiedUnits;
-    const occupancyRate =
-      totalUnits > 0 ? ((occupiedUnits / totalUnits) * 100).toFixed(1) : '0.0';
+    const [expiringLeases] = expiringRows;
+    const [recentPay]      = recentActivity;
+    const [maintBreakdown] = maintenanceBreakdown;
 
-    const currentRevenue = parseFloat(currentMonthRevenue._sum.amount || 0);
-    const lastRevenue = parseFloat(lastMonthRevenue._sum.amount || 0);
+    const totalUnits    = parseInt(totalUnitRow[0].c);
+    const occupiedUnits = parseInt(occupiedRow[0].c);
+    const currentRev    = parseFloat(currRevRow[0].total);
+    const lastRev       = parseFloat(lastRevRow[0].total);
+
     const revenueChange =
-      lastRevenue > 0
-        ? (((currentRevenue - lastRevenue) / lastRevenue) * 100).toFixed(1)
-        : null;
+      lastRev > 0 ? (((currentRev - lastRev) / lastRev) * 100).toFixed(1) : null;
 
     return successResponse(res, {
       portfolio: {
-        totalProperties,
+        totalProperties:  parseInt(totalPropRow[0].c),
         totalUnits,
         occupiedUnits,
-        vacantUnits,
-        occupancyRate: parseFloat(occupancyRate),
-        totalTenants,
-        totalActiveLeases,
+        vacantUnits: totalUnits - occupiedUnits,
+        occupancyRate:
+          totalUnits > 0
+            ? parseFloat(((occupiedUnits / totalUnits) * 100).toFixed(1))
+            : 0,
+        totalTenants: parseInt(tenantRow[0].c),
+        totalActiveLeases: parseInt(activeLeaseRow[0].c),
       },
+
       revenue: {
-        currentMonth: currentRevenue,
-        lastMonth: lastRevenue,
+        currentMonth: currentRev,
+        lastMonth: lastRev,
         changePercent: revenueChange ? parseFloat(revenueChange) : null,
         changeDirection:
-          revenueChange === null ? null : parseFloat(revenueChange) >= 0 ? 'up' : 'down',
+          revenueChange === null
+            ? null
+            : parseFloat(revenueChange) >= 0
+            ? 'up'
+            : 'down',
       },
+
       arrears: {
-        total: parseFloat(activeArrears._sum.amount || 0),
-        count: activeArrears._count,
+        total: parseFloat(arrearsRow[0].total),
+        count: parseInt(arrearsRow[0].cnt),
       },
+
       alerts: {
         expiringLeases: expiringLeases.map((l) => ({
-          ...l,
+          id: l.id,
+          referenceNo: l.referenceNo,
+          endDate: l.endDate,
           daysRemaining: daysUntil(l.endDate),
+          tenant: {
+            firstName: l.firstName,
+            lastName: l.lastName,
+            phone: l.phone,
+          },
+          unit: {
+            identifier: l.identifier,
+            property: { name: l.prop_name },
+          },
         })),
         expiringCount: expiringLeases.length,
-        pendingMaintenance,
+        pendingMaintenance: parseInt(pendingMaintRow[0].c),
       },
-      maintenanceBreakdown: maintenanceByPriority,
-      recentActivity,
+
+      maintenanceBreakdown: maintBreakdown.map((r) => ({
+        priority: r.priority,
+        status: r.status,
+        _count: { id: parseInt(r.cnt) },
+      })),
+
+      recentActivity: recentPay.map((p) => ({
+        id: p.id,
+        receiptNo: p.receiptNo,
+        category: p.category,
+        description: p.description,
+        amount: p.amount,
+        status: p.status,
+        dateIssued: p.dateIssued,
+        lease: {
+          tenant: {
+            firstName: p.firstName,
+            lastName: p.lastName,
+          },
+          unit: {
+            identifier: p.identifier,
+            property: { name: p.prop_name },
+          },
+        },
+      })),
     });
+
   } catch (err) {
     console.error('[getOverview]', err);
     return errorResponse(res, 'Server error', 500);
@@ -163,22 +172,25 @@ const getOverview = async (req, res) => {
 };
 
 // GET /api/dashboard/financial-summary
+
 const getFinancialSummary = async (req, res) => {
   try {
     const { year = new Date().getFullYear() } = req.query;
-    const startYear = new Date(`${year}-01-01`);
-    const endYear = new Date(`${year}-12-31T23:59:59`);
 
-    // Monthly revenue breakdown for the year
-    const payments = await prisma.payment.findMany({
-      where: {
-        status: 'cleared',
-        dateIssued: { gte: startYear, lte: endYear },
-      },
-      select: { amount: true, category: true, dateIssued: true },
-    });
+    const startYear = `${year}-01-01 00:00:00`;
+    const endYear   = `${year}-12-31 23:59:59`;
 
-    // Build monthly breakdown
+    // Get all cleared payments for the year
+    const [payments] = await db.query(
+      `SELECT amount, category, dateIssued 
+       FROM payment 
+       WHERE status = 'cleared' 
+       AND dateIssued >= ? 
+       AND dateIssued <= ?`,
+      [startYear, endYear]
+    );
+
+    // Prepare monthly structure
     const monthly = Array.from({ length: 12 }, (_, i) => ({
       month: i + 1,
       monthName: new Date(parseInt(year), i, 1).toLocaleString('en-NG', { month: 'short' }),
@@ -189,48 +201,60 @@ const getFinancialSummary = async (req, res) => {
       total: 0,
     }));
 
-    payments.forEach((p) => {
-      const month = new Date(p.dateIssued).getMonth(); // 0-based
+    // Prepare category totals
+    const categoryTotals = {
+      rent: 0,
+      service_charge: 0,
+      maintenance: 0,
+      security_levy: 0,
+      other: 0,
+      total: 0,
+    };
+
+    // Process payments
+    payments.forEach(p => {
+      const month  = new Date(p.dateIssued).getMonth();
       const amount = parseFloat(p.amount);
-      const cat = ['rent', 'service_charge', 'maintenance'].includes(p.category)
+
+      // Monthly categories
+      const mCat = ['rent', 'service_charge', 'maintenance'].includes(p.category)
         ? p.category
         : 'other';
-      monthly[month][cat] += amount;
+
+      monthly[month][mCat] += amount;
       monthly[month].total += amount;
+
+      // Total categories
+      const tCat = ['rent', 'service_charge', 'maintenance', 'security_levy'].includes(p.category)
+        ? p.category
+        : 'other';
+
+      categoryTotals[tCat] += amount;
+      categoryTotals.total += amount;
     });
 
-    // Category totals
-    const categoryTotals = payments.reduce(
-      (acc, p) => {
-        const cat = ['rent', 'service_charge', 'maintenance', 'security_levy'].includes(p.category)
-          ? p.category
-          : 'other';
-        acc[cat] = (acc[cat] || 0) + parseFloat(p.amount);
-        acc.total += parseFloat(p.amount);
-        return acc;
-      },
-      { rent: 0, service_charge: 0, maintenance: 0, security_levy: 0, other: 0, total: 0 }
+    // Get arrears
+    const [[arrearsRow]] = await db.query(
+      `SELECT COALESCE(SUM(amount),0) AS total, COUNT(*) AS cnt
+       FROM payment 
+       WHERE status IN ('arrears','overdue') 
+       AND dateIssued >= ? 
+       AND dateIssued <= ?`,
+      [startYear, endYear]
     );
 
-    // Arrears summary
-    const arrearsData = await prisma.payment.aggregate({
-      where: {
-        status: { in: ['arrears', 'overdue'] },
-        dateIssued: { gte: startYear, lte: endYear },
-      },
-      _sum: { amount: true },
-      _count: true,
-    });
-
-    return successResponse(res, {
+    const data = {
       year: parseInt(year),
       monthly,
       categoryTotals,
       arrears: {
-        amount: parseFloat(arrearsData._sum.amount || 0),
-        count: arrearsData._count,
+        amount: parseFloat(arrearsRow.total),
+        count: parseInt(arrearsRow.cnt),
       },
-    });
+    };
+
+    return successResponse(res, data);
+
   } catch (err) {
     console.error('[getFinancialSummary]', err);
     return errorResponse(res, 'Server error', 500);
@@ -240,71 +264,71 @@ const getFinancialSummary = async (req, res) => {
 // GET /api/dashboard/property-performance
 const getPropertyPerformance = async (req, res) => {
   try {
-    const properties = await prisma.property.findMany({
-      where: { status: 'active' },
-      select: {
-        id: true,
-        name: true,
-        city: true,
-        state: true,
-        type: true,
-        units: {
-          select: {
-            id: true,
-            status: true,
-            leases: {
-              where: { status: 'active' },
-              select: {
-                rentAmount: true,
-                paymentFrequency: true,
-              },
-            },
-          },
-        },
-      },
-    });
+    const [properties] = await db.query(
+      `SELECT * FROM property WHERE status = 'active'`
+    );
 
-    const performance = properties.map((p) => {
-      const totalUnits = p.units.length;
-
-      const occupied = p.units.filter((u) => u.status === 'occupied').length;
-      const vacant = p.units.filter((u) => u.status === 'vacant').length;
-
-      const occupancyRate =
-        totalUnits > 0 ? Number(((occupied / totalUnits) * 100).toFixed(1)) : 0;
-
-      // 💰 Calculate estimated monthly yield
-      const estimatedMonthlyYield = p.units.reduce((sum, u) => {
-        return (
-          sum +
-          u.leases.reduce((leaseSum, l) => {
-            const rent = parseFloat(l.rentAmount) || 0;
-
-            let monthlyRent = rent;
-            if (l.paymentFrequency === 'annual') monthlyRent = rent / 12;
-            else if (l.paymentFrequency === 'bi-annual') monthlyRent = rent / 6;
-            else if (l.paymentFrequency === 'quarterly') monthlyRent = rent / 3;
-
-            return leaseSum + monthlyRent;
-          }, 0)
+    const results = await Promise.all(
+      properties.map(async (prop) => {
+        // Get unit stats
+        const [[stats]] = await db.query(
+          `SELECT
+             COUNT(*) AS total,
+             SUM(CASE WHEN status='occupied' THEN 1 ELSE 0 END) AS occupied,
+             SUM(CASE WHEN status='vacant'   THEN 1 ELSE 0 END) AS vacant
+           FROM unit WHERE propertyId = ?`,
+          [prop.id]
         );
-      }, 0);
 
-      return {
-        id: p.id,
-        name: p.name,
-        city: p.city,
-        state: p.state,
-        type: p.type,
-        totalUnits,
-        occupied,
-        vacant,
-        occupancyRate,
-        estimatedMonthlyYield: Math.round(estimatedMonthlyYield),
-      };
-    });
+        // Get active leases
+        const [activeLeases] = await db.query(
+          `SELECT l.rentAmount, l.paymentFrequency
+           FROM lease l
+           JOIN unit u ON u.id = l.unitId
+           WHERE u.propertyId = ? AND l.status = 'active'`,
+          [prop.id]
+        );
 
-    return successResponse(res, performance);
+        // Calculate monthly yield
+        const monthlyYield = activeLeases.reduce((sum, l) => {
+          const rent = parseFloat(l.rentAmount);
+
+          const monthly =
+            l.paymentFrequency === 'annual'
+              ? rent / 12
+              : l.paymentFrequency === 'bi-annual'
+              ? rent / 6
+              : l.paymentFrequency === 'quarterly'
+              ? rent / 3
+              : rent;
+
+          return sum + monthly;
+        }, 0);
+
+        const total = parseInt(stats.total || 0);
+        const occupied = parseInt(stats.occupied || 0);
+        const vacant = parseInt(stats.vacant || 0);
+
+        return {
+          id: prop.id,
+          name: prop.name,
+          city: prop.city,
+          state: prop.state,
+          type: prop.type,
+          totalUnits: total,
+          occupied,
+          vacant,
+          occupancyRate:
+            total > 0
+              ? parseFloat(((occupied / total) * 100).toFixed(1))
+              : 0,
+          estimatedMonthlyYield: Math.round(monthlyYield),
+        };
+      })
+    );
+
+    return successResponse(res, results);
+
   } catch (err) {
     console.error('[getPropertyPerformance]', err);
     return errorResponse(res, 'Server error', 500);

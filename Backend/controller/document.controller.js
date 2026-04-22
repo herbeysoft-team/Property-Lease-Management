@@ -1,6 +1,27 @@
-const prisma = require('../config/prisma');
+const db = require('../utils/db');
 const { successResponse, errorResponse, paginate } = require('../utils/helper');
 const { uploadDocument, uploadMultiple, handleUpload, getFileUrl, deleteFile } = require('../utils/upload');
+
+const shapeDoc = (row) => ({
+  id: row.id, name: row.name, type: row.type, fileUrl: row.fileUrl,
+  fileSize: row.fileSize, mimeType: row.mimeType, uploadedAt: row.uploadedAt,
+  tenantId: row.tenantId, unitId: row.unitId, leaseId: row.leaseId,
+  tenant: row.t_id   ? { id: row.t_id, firstName: row.firstName, lastName: row.lastName } : null,
+  unit:   row.u_id   ? { id: row.u_id, identifier: row.identifier, property: { name: row.prop_name } } : null,
+  lease:  row.l_id   ? { id: row.l_id, referenceNo: row.referenceNo } : null,
+});
+
+const DOC_SELECT = `
+  SELECT d.*,
+    t.id AS t_id, t.firstName, t.lastName,
+    u.id AS u_id, u.identifier, p.name AS prop_name,
+    l.id AS l_id, l.referenceNo
+  FROM document d
+  LEFT JOIN tenant    t ON t.id = d.tenantId
+  LEFT JOIN unit      u ON u.id = d.unitId
+  LEFT JOIN property p ON p.id = u.propertyId
+  LEFT JOIN lease     l ON l.id = d.leaseId
+`;
 
 // GET /api/documents
 const getDocuments = async (req, res) => {
@@ -8,28 +29,16 @@ const getDocuments = async (req, res) => {
     const { tenantId, unitId, leaseId, type } = req.query;
     const { skip, take, buildMeta } = paginate(req.query);
 
-    const where = {};
-    if (tenantId) where.tenantId = parseInt(tenantId);
-    if (unitId) where.unitId = parseInt(unitId);
-    if (leaseId) where.leaseId = parseInt(leaseId);
-    if (type) where.type = type;
+    let where = 'WHERE 1=1'; const params = [];
+    if (tenantId) { where += ' AND d.tenantId = ?'; params.push(parseInt(tenantId)); }
+    if (unitId)   { where += ' AND d.unitId = ?';   params.push(parseInt(unitId)); }
+    if (leaseId)  { where += ' AND d.leaseId = ?';  params.push(parseInt(leaseId)); }
+    if (type)     { where += ' AND d.type = ?';      params.push(type); }
 
-    const [documents, total] = await Promise.all([
-      prisma.document.findMany({
-        where,
-        skip,
-        take,
-        include: {
-          tenant: { select: { id: true, firstName: true, lastName: true } },
-          unit: { select: { id: true, identifier: true, property: { select: { name: true } } } },
-          lease: { select: { id: true, referenceNo: true } },
-        },
-        orderBy: { uploadedAt: 'desc' },
-      }),
-      prisma.document.count({ where }),
-    ]);
+    const [[{ total }]] = await db.query(`SELECT COUNT(*) AS total FROM document d ${where}`, params);
+    const [rows] = await db.query(`${DOC_SELECT} ${where} ORDER BY d.uploadedAt DESC LIMIT ? OFFSET ?`, [...params, take, skip]);
 
-    return successResponse(res, documents, 200, buildMeta(total));
+    return successResponse(res, rows.map(shapeDoc), 200, buildMeta(total));
   } catch (err) {
     console.error('[getDocuments]', err);
     return errorResponse(res, 'Server error', 500);
@@ -39,87 +48,70 @@ const getDocuments = async (req, res) => {
 // GET /api/documents/:id
 const getDocument = async (req, res) => {
   try {
-    const doc = await prisma.document.findUnique({
-      where: { id: parseInt(req.params.id) },
-      include: {
-        tenant: { select: { id: true, firstName: true, lastName: true } },
-        unit: { select: { id: true, identifier: true } },
-        lease: { select: { id: true, referenceNo: true } },
-      },
-    });
-    if (!doc) return errorResponse(res, 'Document not found', 404);
-    return successResponse(res, doc);
+    const [rows] = await db.query(`${DOC_SELECT} WHERE d.id = ?`, [parseInt(req.params.id)]);
+    if (!rows.length) return errorResponse(res, 'Document not found', 404);
+    return successResponse(res, shapeDoc(rows[0]));
   } catch (err) {
     console.error('[getDocument]', err);
     return errorResponse(res, 'Server error', 500);
   }
 };
 
-// POST /api/documents/upload  — single file
+// POST /api/documents/upload
 const uploadSingleDocument = async (req, res) => {
   try {
     await handleUpload(uploadDocument)(req, res);
-
     if (!req.file) return errorResponse(res, 'No file provided', 400);
 
     const { name, type, tenantId, unitId, leaseId } = req.body;
-
-    if (!name || !type) {
-      return errorResponse(res, 'name and type are required', 400);
-    }
+    if (!name || !type) return errorResponse(res, 'name and type are required', 400);
 
     const validTypes = ['receipt', 'agreement', 'id', 'other'];
-    if (!validTypes.includes(type)) {
-      return errorResponse(res, `type must be one of: ${validTypes.join(', ')}`, 400);
-    }
+    if (!validTypes.includes(type)) return errorResponse(res, `type must be one of: ${validTypes.join(', ')}`, 400);
 
-    const doc = await prisma.document.create({
-      data: {
-        name,
-        type,
-        fileUrl: getFileUrl(req.file),
-        fileSize: req.file.size,
-        mimeType: req.file.mimetype,
-        tenantId: tenantId ? parseInt(tenantId) : null,
-        unitId: unitId ? parseInt(unitId) : null,
-        leaseId: leaseId ? parseInt(leaseId) : null,
-      },
-    });
+    const [result] = await db.query(
+      `INSERT INTO document (name, type, fileUrl, fileSize, mimeType, tenantId, unitId, leaseId)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [name, type, getFileUrl(req.file), req.file.size, req.file.mimetype,
+       tenantId ? parseInt(tenantId) : null,
+       unitId   ? parseInt(unitId)   : null,
+       leaseId  ? parseInt(leaseId)  : null]
+    );
 
-    return successResponse(res, doc, 201);
+    const [rows] = await db.query(`${DOC_SELECT} WHERE d.id = ?`, [result.insertId]);
+    return successResponse(res, shapeDoc(rows[0]), 201);
   } catch (err) {
     console.error('[uploadSingleDocument]', err);
     return errorResponse(res, err.message || 'Upload failed', err.status || 500);
   }
 };
 
-// POST /api/documents/upload-multiple  — up to 5 files
+// POST /api/documents/upload-multiple
 const uploadMultipleDocuments = async (req, res) => {
   try {
     await handleUpload(uploadMultiple)(req, res);
-
-    if (!req.files || req.files.length === 0) {
-      return errorResponse(res, 'No files provided', 400);
-    }
+    if (!req.files || req.files.length === 0) return errorResponse(res, 'No files provided', 400);
 
     const { type, tenantId, unitId, leaseId } = req.body;
     const validTypes = ['receipt', 'agreement', 'id', 'other'];
     const docType = validTypes.includes(type) ? type : 'other';
 
-    const created = await prisma.document.createMany({
-      data: req.files.map((file) => ({
-        name: file.originalname,
-        type: docType,
-        fileUrl: getFileUrl(file),
-        fileSize: file.size,
-        mimeType: file.mimetype,
-        tenantId: tenantId ? parseInt(tenantId) : null,
-        unitId: unitId ? parseInt(unitId) : null,
-        leaseId: leaseId ? parseInt(leaseId) : null,
-      })),
-    });
+    const values = req.files.map(f => [
+      f.originalname, docType, getFileUrl(f), f.size, f.mimetype,
+      tenantId ? parseInt(tenantId) : null,
+      unitId   ? parseInt(unitId)   : null,
+      leaseId  ? parseInt(leaseId)  : null,
+    ]);
 
-    return successResponse(res, { count: created.count, message: `${created.count} file(s) uploaded` }, 201);
+    // Bulk insert
+    for (const v of values) {
+      await db.query(
+        `INSERT INTO document (name, type, fileUrl, fileSize, mimeType, tenantId, unitId, leaseId) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        v
+      );
+    }
+
+    return successResponse(res, { count: values.length, message: `${values.length} file(s) uploaded` }, 201);
   } catch (err) {
     console.error('[uploadMultipleDocuments]', err);
     return errorResponse(res, err.message || 'Upload failed', err.status || 500);
@@ -129,25 +121,16 @@ const uploadMultipleDocuments = async (req, res) => {
 // DELETE /api/documents/:id
 const deleteDocument = async (req, res) => {
   try {
-    const doc = await prisma.document.findUnique({ where: { id: parseInt(req.params.id) } });
+    const id = parseInt(req.params.id);
+    const [[doc]] = await db.query('SELECT * FROM document WHERE id = ?', [id]);
     if (!doc) return errorResponse(res, 'Document not found', 404);
-
-    // Remove file from disk
     deleteFile(doc.fileUrl);
-
-    await prisma.document.delete({ where: { id: parseInt(req.params.id) } });
+    await db.query('DELETE FROM document WHERE id = ?', [id]);
     return successResponse(res, { message: 'Document deleted' });
   } catch (err) {
-    if (err.code === 'P2025') return errorResponse(res, 'Document not found', 404);
     console.error('[deleteDocument]', err);
     return errorResponse(res, 'Server error', 500);
   }
 };
 
-module.exports = {
-  getDocuments,
-  getDocument,
-  uploadSingleDocument,
-  uploadMultipleDocuments,
-  deleteDocument,
-};
+module.exports = { getDocuments, getDocument, uploadSingleDocument, uploadMultipleDocuments, deleteDocument };

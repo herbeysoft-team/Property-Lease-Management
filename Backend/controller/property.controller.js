@@ -1,4 +1,4 @@
-const prisma = require('../config/prisma');
+const db = require('../utils/db');
 const { successResponse, errorResponse, paginate } = require('../utils/helper');
 const { handleUpload, uploadImage, getFileUrl, deleteFile } = require('../utils/upload');
 
@@ -8,41 +8,40 @@ const getProperties = async (req, res) => {
     const { search, type, status, city, state } = req.query;
     const { skip, take, buildMeta } = paginate(req.query);
 
-    const where = {};
-    if (type) where.type = type;
-    if (status) where.status = status;
-    if (city) where.city = { contains: city };
-    if (state) where.state = { contains: state };
+    let where = 'WHERE 1=1';
+    const params = [];
+
+    if (type)   { where += ' AND p.type = ?'; params.push(type); }
+    if (status) { where += ' AND p.status = ?'; params.push(status); }
+    if (city)   { where += ' AND p.city LIKE ?'; params.push(`%${city}%`); }
+    if (state)  { where += ' AND p.state LIKE ?'; params.push(`%${state}%`); }
     if (search) {
-      where.OR = [
-        { name: { contains: search } },
-        { address: { contains: search } },
-        { city: { contains: search } },
-      ];
+      where += ' AND (p.name LIKE ? OR p.address LIKE ? OR p.city LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
     }
 
-    const [properties, total] = await Promise.all([
-      prisma.property.findMany({
-        where,
-        skip,
-        take,
-        include: {
-          units: { select: { id: true, identifier: true, status: true } },
-          _count: { select: { units: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
-      prisma.property.count({ where }),
-    ]);
+    const [[{ total }]] = await db.query(
+      `SELECT COUNT(*) AS total FROM property p ${where}`,
+      params
+    );
 
-    // Attach occupancy summary to each property
-    const enriched = properties.map((p) => ({
-      ...p,
-      occupiedUnits: p.units.filter((u) => u.status === 'occupied').length,
-      vacantUnits: p.units.filter((u) => u.status === 'vacant').length,
-    }));
+    const [properties] = await db.query(
+      `SELECT p.*, 
+        (SELECT COUNT(*) FROM unit u WHERE u.propertyId = p.id) AS totalUnits,
+        (SELECT COUNT(*) FROM unit u WHERE u.propertyId = p.id AND u.status = 'occupied') AS occupied_units,
+        (SELECT COUNT(*) FROM unit u WHERE u.propertyId = p.id AND u.status = 'vacant') AS vacant_units
+       FROM property p ${where}
+       ORDER BY p.createdAt DESC
+       LIMIT ? OFFSET ?`,
+      [...params, take, skip]
+    );
 
-    return successResponse(res, enriched, 200, buildMeta(total));
+    return res.json({
+      success: true,
+      data: properties,
+      meta: buildMeta(total)
+    });
+
   } catch (err) {
     console.error('[getProperties]', err);
     return errorResponse(res, 'Server error', 500);
@@ -52,34 +51,58 @@ const getProperties = async (req, res) => {
 // GET /api/properties/:id
 const getProperty = async (req, res) => {
   try {
-    const property = await prisma.property.findUnique({
-      where: { id: parseInt(req.params.id) },
-      include: {
-        units: {
-          include: {
-            leases: {
-              where: { status: 'active' },
-              include: {
-                tenant: {
-                  select: { id: true, firstName: true, lastName: true, phone: true, email: true },
-                },
-              },
-            },
-          },
-        },
-      },
-    });
+    const id = parseInt(req.params.id);
 
-    if (!property) return errorResponse(res, 'Property not found', 404);
+    const [[prop]] = await db.query(
+      'SELECT * FROM property WHERE id = ?',
+      [id]
+    );
+    if (!prop) return errorResponse(res, 'Property not found', 404);
 
-    const occupied = property.units.filter((u) => u.status === 'occupied').length;
-    const vacant = property.units.filter((u) => u.status === 'vacant').length;
+    const [units] = await db.query(
+      `SELECT u.*,
+        t.id as tenantId, t.firstName, t.lastName, t.phone, t.email,
+        l.id AS leaseId, l.referenceNo, l.status AS lease_status
+       FROM unit u
+       LEFT JOIN lease l ON l.unitId = u.id AND l.status = 'active'
+       LEFT JOIN tenant t ON t.id = l.tenantId
+       WHERE u.propertyId = ?`,
+      [id]
+    );
+
+    const occupied = units.filter(u => u.status === 'occupied').length;
+    const vacant = units.filter(u => u.status === 'vacant').length;
     const occupancyRate =
-      property.units.length > 0
-        ? ((occupied / property.units.length) * 100).toFixed(1)
-        : '0.0';
+      units.length > 0 ? ((occupied / units.length) * 100).toFixed(1) : '0.0';
 
-    return successResponse(res, { ...property, occupied, vacant, occupancyRate });
+    prop.units = units.map(u => ({
+      id: u.id,
+      identifier: u.identifier,
+      floor: u.floor,
+      size: u.size,
+      bedrooms: u.bedrooms,
+      bathrooms: u.bathrooms,
+      status: u.status,
+      leases: u.leaseId ? [{
+        id: u.leaseId,
+        referenceNo: u.referenceNo,
+        status: u.lease_status,
+        tenant: {
+          id: u.tenantId,
+          firstName: u.firstName,
+          lastName: u.lastName,
+          phone: u.phone,
+          email: u.email
+        }
+      }] : []
+    }));
+
+    prop.occupied = occupied;
+    prop.vacant = vacant;
+    prop.occupancyRate = occupancyRate;
+
+    return successResponse(res, prop);
+
   } catch (err) {
     console.error('[getProperty]', err);
     return errorResponse(res, 'Server error', 500);
@@ -89,55 +112,74 @@ const getProperty = async (req, res) => {
 // POST /api/properties
 const createProperty = async (req, res) => {
   try {
-    const { name, address, city, state, type, category, totalUnits, description } = req.body;
+    const { name, address, city, state, type, category, totalUnits, description, imageUrl } = req.body;
 
     if (!name || !address || !city || !state || !type) {
       return errorResponse(res, 'name, address, city, state and type are required', 400);
     }
 
-    const property = await prisma.property.create({
-      data: {
+    const [result] = await db.query(
+      `INSERT INTO property (name, address, city, state, type, category, totalUnits, description, imageUrl)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         name,
         address,
         city,
         state,
         type,
-        category: category || null,
-        totalUnits: parseInt(totalUnits) || 1,
-        description: description || null,
-        imageUrl: req.body.imageUrl || null,
-      },
-    });
+        category || null,
+        parseInt(totalUnits) || 1,
+        description || null,
+        imageUrl || null
+      ]
+    );
+
+    const [[property]] = await db.query(
+      'SELECT * FROM property WHERE id = ?',
+      [result.insertId]
+    );
 
     return successResponse(res, property, 201);
+
   } catch (err) {
     console.error('[createProperty]', err);
     return errorResponse(res, 'Server error', 500);
   }
 };
 
-// POST /api/properties/:id/image  (upload property cover image)
+// POST /api/properties/:id/image
 const uploadPropertyImage = async (req, res) => {
   try {
     await handleUpload(uploadImage)(req, res);
 
-    if (!req.file) return errorResponse(res, 'No image file provided', 400);
+    if (!req.file) {
+      return errorResponse(res, 'No image file provided', 400);
+    }
+
+    const id = parseInt(req.params.id);
+
+    const [[prop]] = await db.query(
+      'SELECT * FROM property WHERE id = ?',
+      [id]
+    );
+    if (!prop) return errorResponse(res, 'Property not found', 404);
+
+    if (prop.imageUrl) deleteFile(prop.imageUrl);
 
     const imageUrl = getFileUrl(req.file);
-    const property = await prisma.property.findUnique({
-      where: { id: parseInt(req.params.id) },
-    });
-    if (!property) return errorResponse(res, 'Property not found', 404);
 
-    // Delete old image if exists
-    if (property.imageUrl) deleteFile(property.imageUrl);
+    await db.query(
+      'UPDATE property SET imageUrl = ? WHERE id = ?',
+      [imageUrl, id]
+    );
 
-    const updated = await prisma.property.update({
-      where: { id: parseInt(req.params.id) },
-      data: { imageUrl },
-    });
+    const [[updated]] = await db.query(
+      'SELECT * FROM property WHERE id = ?',
+      [id]
+    );
 
     return successResponse(res, updated);
+
   } catch (err) {
     console.error('[uploadPropertyImage]', err);
     return errorResponse(res, err.message || 'Server error', err.status || 500);
@@ -147,28 +189,47 @@ const uploadPropertyImage = async (req, res) => {
 // PUT /api/properties/:id
 const updateProperty = async (req, res) => {
   try {
-    const { name, address, city, state, type, category, totalUnits, description, status, imageUrl } =
-      req.body;
+    const id = parseInt(req.params.id);
 
-    const property = await prisma.property.update({
-      where: { id: parseInt(req.params.id) },
-      data: {
-        ...(name && { name }),
-        ...(address && { address }),
-        ...(city && { city }),
-        ...(state && { state }),
-        ...(type && { type }),
-        ...(category !== undefined && { category }),
-        ...(totalUnits !== undefined && { totalUnits: parseInt(totalUnits) }),
-        ...(description !== undefined && { description }),
-        ...(status && { status }),
-        ...(imageUrl !== undefined && { imageUrl }),
-      },
-    });
+    const [[prop]] = await db.query(
+      'SELECT id FROM property WHERE id = ?',
+      [id]
+    );
+    if (!prop) return errorResponse(res, 'Property not found', 404);
 
-    return successResponse(res, property);
+    const { name, address, city, state, type, category, totalUnits, description, status, imageUrl } = req.body;
+
+    const fields = [];
+    const params = [];
+
+    if (name !== undefined)        { fields.push('name = ?'); params.push(name); }
+    if (address !== undefined)     { fields.push('address = ?'); params.push(address); }
+    if (city !== undefined)        { fields.push('city = ?'); params.push(city); }
+    if (state !== undefined)       { fields.push('state = ?'); params.push(state); }
+    if (type !== undefined)        { fields.push('type = ?'); params.push(type); }
+    if (category !== undefined)    { fields.push('category = ?'); params.push(category); }
+    if (totalUnits !== undefined)  { fields.push('totalUnits = ?'); params.push(parseInt(totalUnits)); }
+    if (description !== undefined) { fields.push('description = ?'); params.push(description); }
+    if (status !== undefined)      { fields.push('status = ?'); params.push(status); }
+    if (imageUrl !== undefined)    { fields.push('imageUrl = ?'); params.push(imageUrl); }
+
+    if (fields.length === 0) {
+      return errorResponse(res, 'No fields to update', 400);
+    }
+
+    await db.query(
+      `UPDATE property SET ${fields.join(', ')} WHERE id = ?`,
+      [...params, id]
+    );
+
+    const [[updated]] = await db.query(
+      'SELECT * FROM property WHERE id = ?',
+      [id]
+    );
+
+    return successResponse(res, updated);
+
   } catch (err) {
-    if (err.code === 'P2025') return errorResponse(res, 'Property not found', 404);
     console.error('[updateProperty]', err);
     return errorResponse(res, 'Server error', 500);
   }
@@ -177,24 +238,38 @@ const updateProperty = async (req, res) => {
 // DELETE /api/properties/:id
 const deleteProperty = async (req, res) => {
   try {
-    const property = await prisma.property.findUnique({
-      where: { id: parseInt(req.params.id) },
-      include: { units: { include: { leases: { where: { status: 'active' } } } } },
-    });
+    const id = parseInt(req.params.id);
 
-    if (!property) return errorResponse(res, 'Property not found', 404);
+    const [[prop]] = await db.query(
+      'SELECT * FROM property WHERE id = ?',
+      [id]
+    );
+    if (!prop) return errorResponse(res, 'Property not found', 404);
 
-    const hasActiveLeases = property.units.some((u) => u.leases.length > 0);
-    if (hasActiveLeases) {
+    const [[{ activeLeases }]] = await db.query(
+      `SELECT COUNT(*) AS activeLeases
+       FROM lease l
+       JOIN unit u ON u.id = l.unitId
+       WHERE u.propertyId = ? AND l.status = 'active'`,
+      [id]
+    );
+
+    if (activeLeases > 0) {
       return errorResponse(res, 'Cannot delete property with active leases', 400);
     }
 
-    if (property.imageUrl) deleteFile(property.imageUrl);
+    if (prop.imageUrl) deleteFile(prop.imageUrl);
 
-    await prisma.property.delete({ where: { id: parseInt(req.params.id) } });
-    return successResponse(res, { message: 'Property deleted successfully' });
+    await db.query(
+      'DELETE FROM property WHERE id = ?',
+      [id]
+    );
+
+    return successResponse(res, {
+      message: 'Property deleted successfully'
+    });
+
   } catch (err) {
-    if (err.code === 'P2025') return errorResponse(res, 'Property not found', 404);
     console.error('[deleteProperty]', err);
     return errorResponse(res, 'Server error', 500);
   }
@@ -204,33 +279,47 @@ const deleteProperty = async (req, res) => {
 const getPropertyStats = async (req, res) => {
   try {
     const id = parseInt(req.params.id);
-    const [property, payments] = await Promise.all([
-      prisma.property.findUnique({
-        where: { id },
-        include: { units: { select: { id: true, status: true } } },
-      }),
-      prisma.payment.findMany({
-        where: { lease: { unit: { propertyId: id } }, status: 'cleared' },
-        select: { amount: true },
-      }),
-    ]);
 
-    if (!property) return errorResponse(res, 'Property not found', 404);
+    const [[prop]] = await db.query(
+      'SELECT id FROM property WHERE id = ?',
+      [id]
+    );
+    if (!prop) return errorResponse(res, 'Property not found', 404);
 
-    const occupied = property.units.filter((u) => u.status === 'occupied').length;
-    const vacant = property.units.filter((u) => u.status === 'vacant').length;
-    const totalRevenue = payments.reduce((sum, p) => sum + parseFloat(p.amount), 0);
+    const [[stats]] = await db.query(
+      `SELECT
+         COUNT(*) AS totalUnits,
+         SUM(CASE WHEN status='occupied' THEN 1 ELSE 0 END) AS occupied,
+         SUM(CASE WHEN status='vacant'   THEN 1 ELSE 0 END) AS vacant
+       FROM unit WHERE propertyId = ?`,
+      [id]
+    );
 
-    return successResponse(res, {
-      totalUnits: property.units.length,
+    const [[rev]] = await db.query(
+      `SELECT COALESCE(SUM(p.amount), 0) AS total_revenue
+       FROM payment p
+       JOIN lease l ON l.id = p.leaseId
+       JOIN unit u ON u.id = l.unitId
+       WHERE u.propertyId = ? AND p.status = 'cleared'`,
+      [id]
+    );
+
+    const occupied = parseInt(stats.occupied || 0);
+    const totalUnits = parseInt(stats.totalUnits || 0);
+
+    const data = {
+      totalUnits,
       occupied,
-      vacant,
+      vacant: parseInt(stats.vacant || 0),
       occupancyRate:
-        property.units.length > 0
-          ? ((occupied / property.units.length) * 100).toFixed(1)
+        totalUnits > 0
+          ? ((occupied / totalUnits) * 100).toFixed(1)
           : '0.0',
-      totalRevenue,
-    });
+      totalRevenue: parseFloat(rev.total_revenue),
+    };
+
+    return successResponse(res, data);
+
   } catch (err) {
     console.error('[getPropertyStats]', err);
     return errorResponse(res, 'Server error', 500);
@@ -244,5 +333,5 @@ module.exports = {
   uploadPropertyImage,
   updateProperty,
   deleteProperty,
-  getPropertyStats,
+  getPropertyStats
 };

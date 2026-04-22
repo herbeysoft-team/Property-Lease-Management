@@ -1,7 +1,33 @@
-const prisma = require('../config/prisma');
+const db = require('../utils/db');
 const { successResponse, errorResponse, paginate } = require('../utils/helper');
 const { generateInvoiceNo } = require('../utils/generator');
 const { isOverdue } = require('../utils/dateUtils');
+
+const INVOICE_SELECT = `
+  SELECT i.*,
+    l.referenceNo, l.tenantId, l.unitId,
+    t.id AS t_id, t.firstName, t.lastName, t.phone,
+    u.id AS u_id, u.identifier,
+    p.id AS prop_id, p.name AS prop_name
+  FROM invoice i
+  JOIN lease l ON l.id = i.leaseId
+  JOIN tenant t ON t.id = l.tenantId
+  JOIN unit u ON u.id = l.unitId
+  JOIN property p ON p.id = u.propertyId
+`;
+
+const shapeInvoice = (row, payments = []) => ({
+  id: row.id, invoiceNo: row.invoiceNo, leaseId: row.leaseId,
+  amount: row.amount, dueDate: row.dueDate, status: row.status,
+  notes: row.notes, createdAt: row.createdAt, updatedAt: row.updatedAt,
+  isOverdue: row.status === 'pending' && isOverdue(row.dueDate),
+  payments,
+  lease: {
+    referenceNo: row.referenceNo,
+    tenant: { id: row.t_id, firstName: row.firstName, lastName: row.lastName, phone: row.phone },
+    unit: { id: row.u_id, identifier: row.identifier, property: { id: row.prop_id, name: row.prop_name } },
+  },
+});
 
 // GET /api/invoices
 const getInvoices = async (req, res) => {
@@ -9,37 +35,21 @@ const getInvoices = async (req, res) => {
     const { leaseId, tenantId, status } = req.query;
     const { skip, take, buildMeta } = paginate(req.query);
 
-    const where = {};
-    if (status) where.status = status;
-    if (leaseId) where.leaseId = parseInt(leaseId);
-    if (tenantId) where.lease = { tenantId: parseInt(tenantId) };
+    let where = 'WHERE 1=1'; const params = [];
+    if (status)   { where += ' AND i.status = ?';     params.push(status); }
+    if (leaseId)  { where += ' AND i.leaseId = ?';   params.push(parseInt(leaseId)); }
+    if (tenantId) { where += ' AND l.tenantId = ?';  params.push(parseInt(tenantId)); }
 
-    const [invoices, total] = await Promise.all([
-      prisma.invoice.findMany({
-        where,
-        skip,
-        take,
-        include: {
-          lease: {
-            include: {
-              tenant: { select: { id: true, firstName: true, lastName: true, phone: true } },
-              unit: { include: { property: { select: { id: true, name: true } } } },
-            },
-          },
-          payments: { select: { id: true, receiptNo: true, amount: true, status: true, dateIssued: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
-      prisma.invoice.count({ where }),
-    ]);
+    const [[{ total }]] = await db.query(
+      `SELECT COUNT(*) AS total FROM invoice i JOIN lease l ON l.id = i.leaseId ${where}`, params
+    );
 
-    // Auto-flag overdue invoices
-    const enriched = invoices.map((inv) => ({
-      ...inv,
-      isOverdue: inv.status === 'pending' && isOverdue(inv.dueDate),
-    }));
+    const [rows] = await db.query(
+      `${INVOICE_SELECT} ${where} ORDER BY i.createdAt DESC LIMIT ? OFFSET ?`,
+      [...params, take, skip]
+    );
 
-    return successResponse(res, enriched, 200, buildMeta(total));
+    return successResponse(res, rows.map(r => shapeInvoice(r)), 200, buildMeta(total));
   } catch (err) {
     console.error('[getInvoices]', err);
     return errorResponse(res, 'Server error', 500);
@@ -49,21 +59,12 @@ const getInvoices = async (req, res) => {
 // GET /api/invoices/:id
 const getInvoice = async (req, res) => {
   try {
-    const invoice = await prisma.invoice.findUnique({
-      where: { id: parseInt(req.params.id) },
-      include: {
-        lease: {
-          include: {
-            tenant: true,
-            unit: { include: { property: true } },
-          },
-        },
-        payments: true,
-      },
-    });
+    const id = parseInt(req.params.id);
+    const [rows] = await db.query(`${INVOICE_SELECT} WHERE i.id = ?`, [id]);
+    if (!rows.length) return errorResponse(res, 'Invoice not found', 404);
 
-    if (!invoice) return errorResponse(res, 'Invoice not found', 404);
-    return successResponse(res, { ...invoice, isOverdue: invoice.status === 'pending' && isOverdue(invoice.dueDate) });
+    const [payments] = await db.query('SELECT * FROM payment WHERE invoiceId = ?', [id]);
+    return successResponse(res, shapeInvoice(rows[0], payments));
   } catch (err) {
     console.error('[getInvoice]', err);
     return errorResponse(res, 'Server error', 500);
@@ -74,41 +75,26 @@ const getInvoice = async (req, res) => {
 const createInvoice = async (req, res) => {
   try {
     const { leaseId, amount, dueDate, notes } = req.body;
+    if (!leaseId || !amount || !dueDate) return errorResponse(res, 'leaseId, amount and dueDate are required', 400);
 
-    if (!leaseId || !amount || !dueDate) {
-      return errorResponse(res, 'leaseId, amount and dueDate are required', 400);
-    }
-
-    const lease = await prisma.lease.findUnique({ where: { id: parseInt(leaseId) } });
+    const [[lease]] = await db.query('SELECT id, status FROM lease WHERE id = ?', [parseInt(leaseId)]);
     if (!lease) return errorResponse(res, 'Lease not found', 404);
-    if (lease.status !== 'active') {
-      return errorResponse(res, 'Can only create invoices for active leases', 400);
-    }
+    if (lease.status !== 'active') return errorResponse(res, 'Can only create invoices for active leases', 400);
 
     let invoiceNo = generateInvoiceNo();
-    while (await prisma.invoice.findUnique({ where: { invoiceNo } })) {
+    while (true) {
+      const [[exist]] = await db.query('SELECT id FROM invoice WHERE invoiceNo = ?', [invoiceNo]);
+      if (!exist) break;
       invoiceNo = generateInvoiceNo();
     }
 
-    const invoice = await prisma.invoice.create({
-      data: {
-        invoiceNo,
-        leaseId: parseInt(leaseId),
-        amount: parseFloat(amount),
-        dueDate: new Date(dueDate),
-        notes: notes || null,
-      },
-      include: {
-        lease: {
-          include: {
-            tenant: { select: { firstName: true, lastName: true } },
-            unit: { select: { identifier: true, property: { select: { name: true } } } },
-          },
-        },
-      },
-    });
+    const [result] = await db.query(
+      `INSERT INTO invoice (invoiceNo, leaseId, amount, dueDate, notes) VALUES (?, ?, ?, ?, ?)`,
+      [invoiceNo, parseInt(leaseId), parseFloat(amount), new Date(dueDate), notes || null]
+    );
 
-    return successResponse(res, invoice, 201);
+    const [rows] = await db.query(`${INVOICE_SELECT} WHERE i.id = ?`, [result.insertId]);
+    return successResponse(res, shapeInvoice(rows[0]), 201);
   } catch (err) {
     console.error('[createInvoice]', err);
     return errorResponse(res, 'Server error', 500);
@@ -118,21 +104,23 @@ const createInvoice = async (req, res) => {
 // PUT /api/invoices/:id
 const updateInvoice = async (req, res) => {
   try {
+    const id = parseInt(req.params.id);
+    const [[existing]] = await db.query('SELECT id FROM invoice WHERE id = ?', [id]);
+    if (!existing) return errorResponse(res, 'Invoice not found', 404);
+
     const { amount, dueDate, status, notes } = req.body;
+    const fields = []; const params = [];
+    if (amount  !== undefined) { fields.push('amount = ?');   params.push(parseFloat(amount)); }
+    if (dueDate !== undefined) { fields.push('dueDate = ?'); params.push(new Date(dueDate)); }
+    if (status  !== undefined) { fields.push('status = ?');   params.push(status); }
+    if (notes   !== undefined) { fields.push('notes = ?');    params.push(notes); }
 
-    const invoice = await prisma.invoice.update({
-      where: { id: parseInt(req.params.id) },
-      data: {
-        ...(amount !== undefined && { amount: parseFloat(amount) }),
-        ...(dueDate && { dueDate: new Date(dueDate) }),
-        ...(status && { status }),
-        ...(notes !== undefined && { notes }),
-      },
-    });
+    if (fields.length === 0) return errorResponse(res, 'No fields to update', 400);
+    await db.query(`UPDATE invoice SET ${fields.join(', ')} WHERE id = ?`, [...params, id]);
 
-    return successResponse(res, invoice);
+    const [rows] = await db.query(`${INVOICE_SELECT} WHERE i.id = ?`, [id]);
+    return successResponse(res, shapeInvoice(rows[0]));
   } catch (err) {
-    if (err.code === 'P2025') return errorResponse(res, 'Invoice not found', 404);
     console.error('[updateInvoice]', err);
     return errorResponse(res, 'Server error', 500);
   }
@@ -141,34 +129,31 @@ const updateInvoice = async (req, res) => {
 // DELETE /api/invoices/:id
 const deleteInvoice = async (req, res) => {
   try {
-    const invoice = await prisma.invoice.findUnique({
-      where: { id: parseInt(req.params.id) },
-      include: { payments: true },
-    });
+    const id = parseInt(req.params.id);
+    const [[invoice]] = await db.query('SELECT id FROM invoice WHERE id = ?', [id]);
     if (!invoice) return errorResponse(res, 'Invoice not found', 404);
-    if (invoice.payments.length > 0) {
-      return errorResponse(res, 'Cannot delete an invoice with linked payments', 400);
-    }
 
-    await prisma.invoice.delete({ where: { id: parseInt(req.params.id) } });
+    const [[{ linked }]] = await db.query('SELECT COUNT(*) AS linked FROM payment WHERE invoiceId = ?', [id]);
+    if (linked > 0) return errorResponse(res, 'Cannot delete an invoice with linked payments', 400);
+
+    await db.query('DELETE FROM invoice WHERE id = ?', [id]);
     return successResponse(res, { message: 'Invoice deleted' });
   } catch (err) {
-    if (err.code === 'P2025') return errorResponse(res, 'Invoice not found', 404);
     console.error('[deleteInvoice]', err);
     return errorResponse(res, 'Server error', 500);
   }
 };
 
-// POST /api/invoices/:id/mark-paid  — convenience endpoint
+// POST /api/invoices/:id/mark-paid
 const markInvoicePaid = async (req, res) => {
   try {
-    const invoice = await prisma.invoice.update({
-      where: { id: parseInt(req.params.id) },
-      data: { status: 'paid' },
-    });
-    return successResponse(res, invoice);
+    const id = parseInt(req.params.id);
+    const [[invoice]] = await db.query('SELECT id FROM invoice WHERE id = ?', [id]);
+    if (!invoice) return errorResponse(res, 'Invoice not found', 404);
+    await db.query(`UPDATE invoice SET status = 'paid' WHERE id = ?`, [id]);
+    const [rows] = await db.query(`${INVOICE_SELECT} WHERE i.id = ?`, [id]);
+    return successResponse(res, shapeInvoice(rows[0]));
   } catch (err) {
-    if (err.code === 'P2025') return errorResponse(res, 'Invoice not found', 404);
     console.error('[markInvoicePaid]', err);
     return errorResponse(res, 'Server error', 500);
   }
